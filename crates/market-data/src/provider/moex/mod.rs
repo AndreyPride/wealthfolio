@@ -1,10 +1,14 @@
 //! Moscow Exchange (MOEX) market data provider.
 //!
-//! Covers shares, depositary receipts and exchange-traded funds on the MOEX
-//! stock market (MIC `MISX`) via the public ISS API
-//! (<https://iss.moex.com/iss/reference/>). No API key required; current
-//! prices on the free tier are delayed by about 15 minutes, end-of-day history
-//! is complete.
+//! Covers shares, depositary receipts, exchange-traded funds, mutual funds and
+//! bonds (OFZ and corporate) on the MOEX stock market (MIC `MISX`) via the
+//! public ISS API (<https://iss.moex.com/iss/reference/>). No API key required;
+//! current prices on the free tier are delayed by about 15 minutes, end-of-day
+//! history is complete.
+//!
+//! Bond quotes on MOEX are quoted as a percentage of face value (`FACEVALUE`);
+//! this provider converts them into clean currency prices per bond
+//! (`price_pct * face_value / 100`, without accrued interest).
 //!
 //! ISS answers every endpoint with named tables (`{"history": {"columns": [..],
 //! "data": [[..], ..]}}`), pages history 100 rows at a time and lists one row
@@ -97,6 +101,62 @@ const MAIN_BOARDS: &[(&str, &str)] = &[
     ("EQTD", "USD"), // ETFs in USD
     ("EQTU", "EUR"), // ETFs in EUR
 ];
+
+/// Regular order-book boards of the bonds market (OFZ, corporate, municipal,
+/// sovereign) in preference order.
+const BOND_BOARDS: &[(&str, &str)] = &[
+    // Active T+ boards.
+    ("TQOB", "RUB"), // OFZ / government bonds
+    ("TQCB", "RUB"), // corporate and municipal bonds
+    ("TQOD", "USD"), // bonds in USD
+    ("TQOE", "EUR"), // bonds in EUR
+    ("TQOY", "CNY"), // bonds in CNY
+    ("TQRD", "RUB"), // D bonds in RUB
+    ("TQUD", "USD"), // D bonds in USD
+    // Retired T+ boards.
+    ("TQIR", "RUB"), // high-risk bonds in RUB
+    ("TQIU", "USD"), // high-risk bonds in USD
+    ("TQIE", "EUR"), // high-risk bonds in EUR
+    ("TQIY", "CNY"), // high-risk bonds in CNY
+    ("TQED", "EUR"), // D bonds in EUR
+    ("TQOS", "RUB"), // A2 bonds
+    ("TQNO", "RUB"), // B bonds
+    ("TQOV", "RUB"), // V bonds
+    ("TQNB", "RUB"), // unlisted bonds
+    ("TQUS", "USD"), // unlisted bonds in USD
+    // Retired T0 boards.
+    ("EQOB", "RUB"),
+    ("EQOS", "RUB"),
+    ("EQNO", "RUB"),
+    ("EQOV", "RUB"),
+    ("EQNB", "RUB"),
+    ("EQDB", "RUB"),
+    ("EQEU", "USD"),
+    ("EQEO", "EUR"),
+    ("EQYO", "CNY"),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum MarketKind {
+    Shares,
+    Bonds,
+}
+
+impl MarketKind {
+    fn iss_market(self) -> &'static str {
+        match self {
+            Self::Shares => "shares",
+            Self::Bonds => "bonds",
+        }
+    }
+
+    fn boards(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Shares => MAIN_BOARDS,
+            Self::Bonds => BOND_BOARDS,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // ISS table model
@@ -214,14 +274,63 @@ fn iss_currency(code: Option<&str>) -> String {
     }
 }
 
-fn main_board_rank(board: &str) -> Option<usize> {
-    MAIN_BOARDS
+fn market_board_rank(market: MarketKind, board: &str) -> Option<usize> {
+    market
+        .boards()
         .iter()
         .position(|(main, _)| main.eq_ignore_ascii_case(board))
 }
 
-fn main_board_currency(board: &str) -> Option<&'static str> {
-    main_board_rank(board).map(|rank| MAIN_BOARDS[rank].1)
+fn any_board_currency(board: &str) -> Option<&'static str> {
+    market_board_rank(MarketKind::Shares, board)
+        .map(|rank| MAIN_BOARDS[rank].1)
+        .or_else(|| market_board_rank(MarketKind::Bonds, board).map(|rank| BOND_BOARDS[rank].1))
+}
+
+fn row_currency(row: &IssRow<'_>, market: MarketKind) -> String {
+    let raw = match market {
+        MarketKind::Bonds => row.text("FACEUNIT").or_else(|| row.text("CURRENCYID")),
+        MarketKind::Shares => row.text("CURRENCYID"),
+    };
+    iss_currency(raw)
+}
+
+/// Return `Some(None)` for shares, `Some(Some(fv))` for bonds with a positive
+/// face value, or `None` when a bond row lacks a usable `FACEVALUE`.
+fn bond_face_value(row: &IssRow<'_>, market: MarketKind) -> Option<Option<Decimal>> {
+    match market {
+        MarketKind::Shares => Some(None),
+        MarketKind::Bonds => row
+            .decimal("FACEVALUE")
+            .filter(|fv| *fv > Decimal::ZERO)
+            .map(Some),
+    }
+}
+
+/// Only Russian OFZ issues on MOEX have `SECID != ISIN` (`SU...` vs `RU...`).
+fn is_ru_isin(code: &str) -> bool {
+    code.len() == 12
+        && code.starts_with("RU")
+        && code.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Convert a MOEX bond percentage quote into clean currency price per bond.
+fn bond_clean_price(price_pct: Decimal, face_value: Decimal) -> Option<Decimal> {
+    if price_pct <= Decimal::ZERO || face_value <= Decimal::ZERO {
+        return None;
+    }
+    price_pct
+        .checked_mul(face_value)?
+        .checked_div(Decimal::from(100))
+        .map(|d| d.normalize())
+}
+
+fn scale_optional_price(price: Option<Decimal>, face_value: Option<Decimal>) -> Option<Decimal> {
+    let price = price.filter(|p| *p > Decimal::ZERO)?;
+    match face_value {
+        Some(fv) => bond_clean_price(price, fv),
+        None => Some(price),
+    }
 }
 
 /// Calendar dates of a history request. Daily bars are stamped 15:50 UTC on
@@ -233,9 +342,14 @@ fn history_dates(start: DateTime<Utc>, end: DateTime<Utc>) -> (NaiveDate, NaiveD
 }
 
 /// Rank a board for a quote: boards trading in the hinted currency first,
-/// then the `MAIN_BOARDS` order. `None` for boards that are not main boards.
-fn board_rank(board: &str, currency: &str, currency_hint: Option<&str>) -> Option<(u8, usize)> {
-    let rank = main_board_rank(board)?;
+/// then the market's board order. `None` for boards that are not main boards.
+fn board_rank(
+    market: MarketKind,
+    board: &str,
+    currency: &str,
+    currency_hint: Option<&str>,
+) -> Option<(u8, usize)> {
+    let rank = market_board_rank(market, board)?;
     let currency_mismatch = currency_hint.is_some_and(|hint| !hint.eq_ignore_ascii_case(currency));
     Some((u8::from(currency_mismatch), rank))
 }
@@ -261,35 +375,51 @@ fn moscow_datetime_utc(text: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-/// Rows of the `boards` table that are main boards of the shares market,
-/// with their rank.
-fn main_share_boards<'a>(boards: &'a IssTable) -> impl Iterator<Item = (usize, IssRow<'a>)> {
+/// Rows of the `boards` table that are main boards of the shares or bonds
+/// market, with their rank and market kind.
+fn main_market_boards<'a>(
+    boards: &'a IssTable,
+) -> impl Iterator<Item = (usize, MarketKind, IssRow<'a>)> {
     boards
         .rows()
         .filter(|row| {
             row.text("engine")
                 .is_none_or(|engine| engine.eq_ignore_ascii_case("stock"))
-                && row
-                    .text("market")
-                    .is_none_or(|market| market.eq_ignore_ascii_case("shares"))
         })
-        .filter_map(|row| Some((main_board_rank(row.text("boardid")?)?, row)))
+        .filter_map(|row| {
+            let market = match row.text("market") {
+                None => MarketKind::Shares,
+                Some(m) if m.eq_ignore_ascii_case("shares") => MarketKind::Shares,
+                Some(m) if m.eq_ignore_ascii_case("bonds") => MarketKind::Bonds,
+                Some(_) => return None,
+            };
+            let rank = market_board_rank(market, row.text("boardid")?)?;
+            Some((rank, market, row))
+        })
 }
 
-/// Main boards of the shares market whose history overlaps `[from, till]`.
-fn history_boards(boards: &IssTable, from: NaiveDate, till: NaiveDate) -> Vec<String> {
-    let mut selected: Vec<(usize, String)> = main_share_boards(boards)
-        .filter_map(|(rank, row)| {
+/// Main boards of the shares or bonds market whose history overlaps `[from, till]`.
+fn history_boards(
+    boards: &IssTable,
+    from: NaiveDate,
+    till: NaiveDate,
+) -> Vec<(MarketKind, String)> {
+    let mut selected: Vec<(usize, MarketKind, String)> = main_market_boards(boards)
+        .filter_map(|(rank, market, row)| {
             let board = row.text("boardid")?;
             // Missing bounds mean ISS has no history there yet: skip.
             let history_from = row.date("history_from")?;
             let history_till = row.date("history_till")?;
-            (history_from <= till && history_till >= from).then(|| (rank, board.to_uppercase()))
+            (history_from <= till && history_till >= from)
+                .then(|| (rank, market, board.to_uppercase()))
         })
         .collect();
     selected.sort();
-    selected.dedup_by(|a, b| a.1 == b.1);
-    selected.into_iter().map(|(_, board)| board).collect()
+    selected.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
+    selected
+        .into_iter()
+        .map(|(_, market, board)| (market, board))
+        .collect()
 }
 
 /// Next `start` offset from a `history.cursor` table, if more pages remain.
@@ -307,6 +437,7 @@ fn next_history_start(cursor: Option<&IssTable>) -> Option<i64> {
 /// `LEGALCLOSEPRICE` (the official closing price) fills in when present.
 fn merge_history_rows<'a>(
     rows: impl Iterator<Item = IssRow<'a>>,
+    market: MarketKind,
     currency_hint: Option<&str>,
     merged: &mut BTreeMap<NaiveDate, ((u8, usize), Quote)>,
 ) {
@@ -314,17 +445,17 @@ fn merge_history_rows<'a>(
         let (Some(board), Some(date)) = (row.board(), row.date("TRADEDATE")) else {
             continue;
         };
-        let Some(close) = row
-            .decimal("CLOSE")
-            .or_else(|| row.decimal("LEGALCLOSEPRICE"))
-        else {
+        let Some(face_value) = bond_face_value(&row, market) else {
             continue;
         };
-        if close <= Decimal::ZERO {
+        let raw_close = row
+            .decimal("CLOSE")
+            .or_else(|| row.decimal("LEGALCLOSEPRICE"));
+        let Some(close) = scale_optional_price(raw_close, face_value) else {
             continue;
-        }
-        let currency = iss_currency(row.text("CURRENCYID"));
-        let Some(rank) = board_rank(board, &currency, currency_hint) else {
+        };
+        let currency = row_currency(&row, market);
+        let Some(rank) = board_rank(market, board, &currency, currency_hint) else {
             continue;
         };
         if merged
@@ -335,9 +466,9 @@ fn merge_history_rows<'a>(
         }
         let quote = Quote {
             timestamp: session_close_utc(date),
-            open: row.decimal("OPEN"),
-            high: row.decimal("HIGH"),
-            low: row.decimal("LOW"),
+            open: scale_optional_price(row.decimal("OPEN"), face_value),
+            high: scale_optional_price(row.decimal("HIGH"), face_value),
+            low: scale_optional_price(row.decimal("LOW"), face_value),
             close,
             volume: row.decimal("VOLUME"),
             currency,
@@ -348,14 +479,16 @@ fn merge_history_rows<'a>(
 }
 
 /// Build the latest quote from the `securities` and `marketdata` tables of
-/// `engines/stock/markets/shares/securities/{SECID}`.
+/// `engines/stock/markets/{shares|bonds}/securities/{SECID}`.
 ///
 /// Uses the last trade (`LAST`), then the current official price
 /// (`LCURRENTPRICE`), and before the first trade of the day the previous
-/// close (`PREVPRICE`) stamped with its own date.
+/// close (`PREVPRICE`) stamped with its own date. For bonds, percentage quotes
+/// are converted into clean currency prices using `FACEVALUE`.
 fn latest_quote_from_tables(
     securities: &IssTable,
     marketdata: &IssTable,
+    market: MarketKind,
     currency_hint: Option<&str>,
 ) -> Option<Quote> {
     let board_info: HashMap<String, IssRow<'_>> = securities
@@ -371,30 +504,31 @@ fn latest_quote_from_tables(
         let Some(security) = board_info.get(&board.to_uppercase()) else {
             continue;
         };
-        let currency = iss_currency(security.text("CURRENCYID"));
-        let Some(rank) = board_rank(board, &currency, currency_hint) else {
+        let currency = row_currency(security, market);
+        let Some(rank) = board_rank(market, board, &currency, currency_hint) else {
+            continue;
+        };
+        let Some(face_value) = bond_face_value(security, market) else {
             continue;
         };
 
-        let live = row.decimal("LAST").or_else(|| row.decimal("LCURRENTPRICE"));
-        let quote = match live.filter(|price| *price > Decimal::ZERO) {
+        let raw_live = row.decimal("LAST").or_else(|| row.decimal("LCURRENTPRICE"));
+        let quote = match scale_optional_price(raw_live, face_value) {
             Some(close) => Quote {
                 timestamp: row
                     .text("SYSTIME")
                     .and_then(moscow_datetime_utc)
                     .unwrap_or_else(Utc::now),
-                open: row.decimal("OPEN"),
-                high: row.decimal("HIGH"),
-                low: row.decimal("LOW"),
+                open: scale_optional_price(row.decimal("OPEN"), face_value),
+                high: scale_optional_price(row.decimal("HIGH"), face_value),
+                low: scale_optional_price(row.decimal("LOW"), face_value),
                 close,
                 volume: row.decimal("VOLTODAY"),
                 currency,
                 source: PROVIDER_ID.to_string(),
             },
             None => {
-                let Some(close) = security
-                    .decimal("PREVPRICE")
-                    .filter(|price| *price > Decimal::ZERO)
+                let Some(close) = scale_optional_price(security.decimal("PREVPRICE"), face_value)
                 else {
                     continue;
                 };
@@ -423,6 +557,9 @@ fn latest_quote_from_tables(
 
 /// Map an ISS security `type` to Wealthfolio's search asset types.
 fn asset_type_for(iss_type: &str) -> &'static str {
+    if iss_type.ends_with("_bond") || iss_type == "bond" {
+        return "BOND";
+    }
     match iss_type {
         "exchange_ppif" | "etf_ppif" => "ETF",
         "public_ppif" | "interval_ppif" | "private_ppif" | "stock_mortgage" => "MUTUALFUND",
@@ -444,7 +581,7 @@ fn search_results_from_table(securities: &IssTable, query: &str) -> Vec<SearchRe
         })
         .filter_map(|row| {
             let board = row.text("primary_boardid")?;
-            let currency = main_board_currency(board)?;
+            let currency = any_board_currency(board)?;
             let secid = row.text("secid")?;
             let name = row
                 .text("name")
@@ -460,6 +597,31 @@ fn search_results_from_table(securities: &IssTable, query: &str) -> Vec<SearchRe
             )
         })
         .collect()
+}
+
+/// Resolve an ISIN or SECID query from a bond `securities` table into its SECID.
+fn extract_matching_bond_secid(securities: &IssTable, query: &str) -> Option<String> {
+    let needle = query.trim();
+    securities
+        .rows()
+        .filter(|row| {
+            row.text("isin")
+                .is_some_and(|isin| isin.eq_ignore_ascii_case(needle))
+                || row
+                    .text("secid")
+                    .is_some_and(|secid| secid.eq_ignore_ascii_case(needle))
+        })
+        .filter_map(|row| {
+            let secid = normalize_secid(row.text("secid")?).ok()?;
+            let board_rank = row
+                .text("primary_boardid")
+                .and_then(|board| market_board_rank(MarketKind::Bonds, board))
+                .unwrap_or(usize::MAX);
+            let traded_rank = u8::from(row.int("is_traded") != Some(1));
+            Some(((traded_rank, board_rank), secid))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, secid)| secid)
 }
 
 fn split_events(
@@ -515,6 +677,11 @@ fn profile_from_description(description: &IssTable) -> Option<AssetProfile> {
     if let Some(isin) = fields.get("ISIN") {
         profile = profile.isin(*isin);
     }
+    if profile.quote_type.as_deref() == Some("BOND") {
+        if let Some(faceunit) = fields.get("FACEUNIT") {
+            profile.currency = Some(iss_currency(Some(*faceunit)));
+        }
+    }
     Some(profile)
 }
 
@@ -534,9 +701,14 @@ fn normalize_secid(symbol: &str) -> Result<String, MarketDataError> {
     }
 }
 
-fn secid_from_instrument(instrument: &ProviderInstrument) -> Result<String, MarketDataError> {
+fn secid_and_market_from_instrument(
+    instrument: &ProviderInstrument,
+) -> Result<(String, MarketKind), MarketDataError> {
     match instrument {
-        ProviderInstrument::EquitySymbol { symbol } => normalize_secid(symbol),
+        ProviderInstrument::EquitySymbol { symbol } => {
+            Ok((normalize_secid(symbol)?, MarketKind::Shares))
+        }
+        ProviderInstrument::BondIsin { isin } => Ok((normalize_secid(isin)?, MarketKind::Bonds)),
         other => Err(MarketDataError::UnsupportedAssetType(format!(
             "{:?}",
             other
@@ -628,6 +800,49 @@ impl MoexProvider {
             }
         })
     }
+
+    async fn resolve_bond_secid(&self, query: &str) -> Result<Option<String>, MarketDataError> {
+        let response = self
+            .get_json(&format!(
+                "securities.json?iss.meta=off&q={}&engine=stock&market=bonds&limit=10\
+                 &securities.columns=secid,isin,is_traded,primary_boardid",
+                encode(query)
+            ))
+            .await?;
+        Ok(table(&response, "securities")
+            .and_then(|securities| extract_matching_bond_secid(securities, query)))
+    }
+
+    async fn fetch_latest_quote_on_market(
+        &self,
+        secid: &str,
+        market: MarketKind,
+        currency_hint: Option<&str>,
+    ) -> Result<(Option<Quote>, bool), MarketDataError> {
+        let sec_cols = match market {
+            MarketKind::Shares => "SECID,BOARDID,PREVPRICE,PREVDATE,CURRENCYID",
+            MarketKind::Bonds => "SECID,BOARDID,PREVPRICE,PREVDATE,CURRENCYID,FACEVALUE,FACEUNIT",
+        };
+        let response = self
+            .get_json(&format!(
+                "engines/stock/markets/{}/securities/{}.json?iss.meta=off\
+                 &iss.only=securities,marketdata\
+                 &securities.columns={}\
+                 &marketdata.columns=SECID,BOARDID,LAST,LCURRENTPRICE,OPEN,HIGH,LOW,VOLTODAY,SYSTIME",
+                market.iss_market(),
+                encode(secid),
+                sec_cols
+            ))
+            .await?;
+        let empty = IssTable::default();
+        let securities = table(&response, "securities").unwrap_or(&empty);
+        let marketdata = table(&response, "marketdata").unwrap_or(&empty);
+        let found = !securities.data.is_empty();
+        Ok((
+            latest_quote_from_tables(securities, marketdata, market, currency_hint),
+            found,
+        ))
+    }
 }
 
 #[async_trait]
@@ -642,7 +857,7 @@ impl MarketDataProvider for MoexProvider {
 
     fn capabilities(&self) -> ProviderCapabilities {
         ProviderCapabilities {
-            instrument_kinds: &[InstrumentKind::Equity],
+            instrument_kinds: &[InstrumentKind::Equity, InstrumentKind::Bond],
             coverage: Coverage::moex(),
             supports_latest: true,
             supports_historical: true,
@@ -665,22 +880,41 @@ impl MarketDataProvider for MoexProvider {
         context: &QuoteContext,
         instrument: ProviderInstrument,
     ) -> Result<Quote, MarketDataError> {
-        let secid = secid_from_instrument(&instrument)?;
-        let response = self
-            .get_json(&format!(
-                "engines/stock/markets/shares/securities/{}.json?iss.meta=off\
-                 &iss.only=securities,marketdata\
-                 &securities.columns=SECID,BOARDID,PREVPRICE,PREVDATE,CURRENCYID\
-                 &marketdata.columns=SECID,BOARDID,LAST,LCURRENTPRICE,OPEN,HIGH,LOW,VOLTODAY,SYSTIME",
-                encode(&secid)
-            ))
+        let (secid, primary_market) = secid_and_market_from_instrument(&instrument)?;
+        let hint = currency_hint(context);
+        let (quote, mut found) = self
+            .fetch_latest_quote_on_market(&secid, primary_market, hint.as_deref())
             .await?;
-        let empty = IssTable::default();
-        let securities = table(&response, "securities").unwrap_or(&empty);
-        let marketdata = table(&response, "marketdata").unwrap_or(&empty);
-        latest_quote_from_tables(securities, marketdata, currency_hint(context).as_deref()).ok_or(
-            MarketDataError::SymbolNotFound(format!("{}@{}", secid, MIC)),
-        )
+        if let Some(quote) = quote {
+            return Ok(quote);
+        }
+        if !found && primary_market == MarketKind::Shares {
+            let (bond_quote, bond_found) = self
+                .fetch_latest_quote_on_market(&secid, MarketKind::Bonds, hint.as_deref())
+                .await?;
+            if let Some(quote) = bond_quote {
+                return Ok(quote);
+            }
+            found = bond_found;
+        }
+        if !found && is_ru_isin(&secid) {
+            if let Some(resolved) = self
+                .resolve_bond_secid(&secid)
+                .await?
+                .filter(|resolved| resolved != &secid)
+            {
+                if let (Some(quote), _) = self
+                    .fetch_latest_quote_on_market(&resolved, MarketKind::Bonds, hint.as_deref())
+                    .await?
+                {
+                    return Ok(quote);
+                }
+            }
+        }
+        Err(MarketDataError::SymbolNotFound(format!(
+            "{}@{}",
+            secid, MIC
+        )))
     }
 
     async fn get_historical_quotes(
@@ -690,26 +924,41 @@ impl MarketDataProvider for MoexProvider {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<Quote>, MarketDataError> {
-        let secid = secid_from_instrument(&instrument)?;
+        let (mut secid, _) = secid_and_market_from_instrument(&instrument)?;
         let (from, till) = history_dates(start, end);
         if from > till {
             return Ok(Vec::new());
         }
 
-        let boards_response = self
-            .get_json(&format!(
+        let boards_url = |id: &str| {
+            format!(
                 "securities/{}.json?iss.meta=off&iss.only=boards\
                  &boards.columns=boardid,market,engine,history_from,history_till",
-                encode(&secid)
-            ))
-            .await?;
+                encode(id)
+            )
+        };
+        let mut boards_response = self.get_json(&boards_url(&secid)).await?;
         let empty = IssTable::default();
+        if main_market_boards(table(&boards_response, "boards").unwrap_or(&empty))
+            .next()
+            .is_none()
+            && is_ru_isin(&secid)
+        {
+            if let Some(resolved) = self
+                .resolve_bond_secid(&secid)
+                .await?
+                .filter(|resolved| resolved != &secid)
+            {
+                secid = resolved;
+                boards_response = self.get_json(&boards_url(&secid)).await?;
+            }
+        }
         let board_table = table(&boards_response, "boards").unwrap_or(&empty);
         let boards = history_boards(board_table, from, till);
         if boards.is_empty() {
-            // A listed share without history in the range (e.g. today's bar
+            // A listed security without history in the range (e.g. today's bar
             // before ISS publishes it) is not a missing symbol.
-            return Err(if main_share_boards(board_table).next().is_some() {
+            return Err(if main_market_boards(board_table).next().is_some() {
                 MarketDataError::NoDataForRange
             } else {
                 MarketDataError::SymbolNotFound(format!("{}@{}", secid, MIC))
@@ -718,23 +967,33 @@ impl MarketDataProvider for MoexProvider {
 
         let hint = currency_hint(context);
         let mut merged = BTreeMap::new();
-        for board in boards {
+        for (market, board) in boards {
+            let cols = match market {
+                MarketKind::Shares => {
+                    "BOARDID,TRADEDATE,OPEN,HIGH,LOW,CLOSE,LEGALCLOSEPRICE,VOLUME,CURRENCYID"
+                }
+                MarketKind::Bonds => {
+                    "BOARDID,TRADEDATE,OPEN,HIGH,LOW,CLOSE,LEGALCLOSEPRICE,VOLUME,CURRENCYID,FACEVALUE,FACEUNIT"
+                }
+            };
             let mut start_offset = 0_i64;
             for _ in 0..MAX_HISTORY_PAGES {
                 let page = self
                     .get_json(&format!(
-                        "history/engines/stock/markets/shares/boards/{}/securities/{}.json\
+                        "history/engines/stock/markets/{}/boards/{}/securities/{}.json\
                          ?iss.meta=off&iss.only=history,history.cursor&from={}&till={}&start={}\
-                         &history.columns=BOARDID,TRADEDATE,OPEN,HIGH,LOW,CLOSE,LEGALCLOSEPRICE,VOLUME,CURRENCYID",
+                         &history.columns={}",
+                        market.iss_market(),
                         encode(&board),
                         encode(&secid),
                         from.format("%Y-%m-%d"),
                         till.format("%Y-%m-%d"),
-                        start_offset
+                        start_offset,
+                        cols
                     ))
                     .await?;
                 if let Some(history) = table(&page, "history") {
-                    merge_history_rows(history.rows(), hint.as_deref(), &mut merged);
+                    merge_history_rows(history.rows(), market, hint.as_deref(), &mut merged);
                 }
                 match next_history_start(table(&page, "history.cursor")) {
                     Some(next) => start_offset = next,
@@ -753,7 +1012,7 @@ impl MarketDataProvider for MoexProvider {
         }
         let response = self
             .get_json(&format!(
-                "securities.json?iss.meta=off&q={}&engine=stock&market=shares&limit=20\
+                "securities.json?iss.meta=off&q={}&engine=stock&limit=100\
                  &securities.columns=secid,shortname,name,isin,is_traded,type,primary_boardid",
                 encode(query)
             ))
@@ -770,7 +1029,10 @@ impl MarketDataProvider for MoexProvider {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<SplitEvent>, MarketDataError> {
-        let secid = secid_from_instrument(&instrument)?;
+        let (secid, market) = secid_and_market_from_instrument(&instrument)?;
+        if market == MarketKind::Bonds {
+            return Ok(Vec::new());
+        }
         let response = self
             .get_json(&format!(
                 "statistics/engines/stock/splits/{}.json?iss.meta=off&iss.only=splits",
@@ -783,45 +1045,64 @@ impl MarketDataProvider for MoexProvider {
     }
 
     async fn get_profile(&self, symbol: &str) -> Result<AssetProfile, MarketDataError> {
-        // The registry may pass "MISX:SECID" or a bare SECID.
+        // The registry may pass "MISX:SECID" or a bare SECID/ISIN.
         let bare = symbol
             .split_once(':')
             .map(|(_, secid)| secid)
             .unwrap_or(symbol);
-        let secid = normalize_secid(bare)?;
-        let response = self
-            .get_json(&format!(
+        let mut secid = normalize_secid(bare)?;
+        let profile_url = |id: &str| {
+            format!(
                 "securities/{}.json?iss.meta=off&iss.only=description,boards\
                  &description.columns=name,value&boards.columns=boardid,market,engine,is_primary,currencyid",
-                encode(&secid)
-            ))
-            .await?;
+                encode(id)
+            )
+        };
+        let mut response = self.get_json(&profile_url(&secid)).await?;
+        if table(&response, "description")
+            .and_then(profile_from_description)
+            .is_none()
+            && is_ru_isin(&secid)
+        {
+            if let Some(resolved) = self
+                .resolve_bond_secid(&secid)
+                .await?
+                .filter(|resolved| resolved != &secid)
+            {
+                secid = resolved;
+                response = self.get_json(&profile_url(&secid)).await?;
+            }
+        }
         let mut profile = table(&response, "description")
             .and_then(profile_from_description)
             .ok_or_else(|| MarketDataError::SymbolNotFound(format!("{}@{}", secid, MIC)))?;
-        if let Some(boards) = table(&response, "boards") {
-            profile.currency = main_share_boards(boards)
-                .min_by_key(|(rank, row)| (row.int("is_primary") != Some(1), *rank))
-                .map(|(_, row)| iss_currency(row.text("currencyid")));
+        if profile.currency.is_none() {
+            if let Some(boards) = table(&response, "boards") {
+                profile.currency = main_market_boards(boards)
+                    .min_by_key(|(rank, _, row)| (row.int("is_primary") != Some(1), *rank))
+                    .map(|(_, _, row)| iss_currency(row.text("currencyid")));
+            }
         }
-        let market = self.get_json(&format!(
-            "engines/stock/markets/shares/securities/{}.json?iss.meta=off&iss.only=marketdata&marketdata.columns=BOARDID,ISSUECAPITALIZATION",
-            encode(&secid)
-        )).await;
-        // Optional enrichment must not discard the security's identity on failure.
-        if let Ok(market) = market {
-            profile.market_cap = table(&market, "marketdata").and_then(|rows| {
-                rows.rows()
-                    .filter_map(|row| {
-                        Some((
-                            main_board_rank(row.board()?)?,
-                            row.decimal("ISSUECAPITALIZATION")?,
-                        ))
-                    })
-                    .filter(|(_, value)| *value > Decimal::ZERO)
-                    .min_by_key(|(rank, _)| *rank)
-                    .and_then(|(_, value)| value.to_f64())
-            });
+        if profile.quote_type.as_deref() != Some("BOND") {
+            let market = self.get_json(&format!(
+                "engines/stock/markets/shares/securities/{}.json?iss.meta=off&iss.only=marketdata&marketdata.columns=BOARDID,ISSUECAPITALIZATION",
+                encode(&secid)
+            )).await;
+            // Optional enrichment must not discard the security's identity on failure.
+            if let Ok(market) = market {
+                profile.market_cap = table(&market, "marketdata").and_then(|rows| {
+                    rows.rows()
+                        .filter_map(|row| {
+                            Some((
+                                market_board_rank(MarketKind::Shares, row.board()?)?,
+                                row.decimal("ISSUECAPITALIZATION")?,
+                            ))
+                        })
+                        .filter(|(_, value)| *value > Decimal::ZERO)
+                        .min_by_key(|(rank, _)| *rank)
+                        .and_then(|(_, value)| value.to_f64())
+                });
+            }
         }
         Ok(profile)
     }
@@ -877,6 +1158,9 @@ mod tests {
         assert!(caps.supports_search && caps.supports_profile);
         assert!(!caps.supports_dividends);
         assert!(caps.supports_instrument(&context(None).instrument));
+        assert!(caps.supports_instrument(&InstrumentId::Bond {
+            isin: Arc::from("RU000A103MX5"),
+        }));
         let xpar = InstrumentId::Equity {
             ticker: Arc::from("AFLT"),
             mic: Some(Cow::Borrowed("XPAR")),
@@ -888,7 +1172,12 @@ mod tests {
     fn history_keeps_only_main_board_and_maps_sur_to_rub() {
         let response = parse(HISTORY_ALL_BOARDS);
         let mut merged = BTreeMap::new();
-        merge_history_rows(response["history"].rows(), Some("RUB"), &mut merged);
+        merge_history_rows(
+            response["history"].rows(),
+            MarketKind::Shares,
+            Some("RUB"),
+            &mut merged,
+        );
         let quotes: Vec<Quote> = merged.into_values().map(|(_, q)| q).collect();
 
         assert_eq!(quotes.len(), 2);
@@ -917,10 +1206,39 @@ mod tests {
                 ]}}"#,
         );
         let mut merged = BTreeMap::new();
-        merge_history_rows(response["history"].rows(), None, &mut merged);
+        merge_history_rows(
+            response["history"].rows(),
+            MarketKind::Shares,
+            None,
+            &mut merged,
+        );
         assert_eq!(merged.len(), 1);
         let (_, quote) = merged.values().next().unwrap();
         assert_eq!(quote.close, Decimal::from_str("251.3").unwrap());
+    }
+
+    #[test]
+    fn bond_history_converts_percent_of_face_value_to_clean_price() {
+        let response = parse(
+            r#"{"history": {
+                "columns": ["BOARDID","TRADEDATE","OPEN","HIGH","LOW","CLOSE","LEGALCLOSEPRICE","VOLUME","CURRENCYID","FACEVALUE"],
+                "data": [
+                    ["TQOB","2026-12-25",81.5,82.0,81.0,81.749,81.599,1000,"SUR",1526.35],
+                    ["TQOB","2026-12-26",null,null,null,80.43,null,500,"SUR",1000]
+                ]}}"#,
+        );
+        let mut merged = BTreeMap::new();
+        merge_history_rows(
+            response["history"].rows(),
+            MarketKind::Bonds,
+            Some("RUB"),
+            &mut merged,
+        );
+        let quotes: Vec<Quote> = merged.into_values().map(|(_, q)| q).collect();
+        assert_eq!(quotes.len(), 2);
+        assert_eq!(quotes[0].close, Decimal::from_str("1247.7758615").unwrap());
+        assert_eq!(quotes[1].close, Decimal::from_str("804.3").unwrap());
+        assert_eq!(quotes[1].currency, "RUB");
     }
 
     #[test]
@@ -934,11 +1252,21 @@ mod tests {
                 ]}}"#,
         );
         let mut usd = BTreeMap::new();
-        merge_history_rows(response["history"].rows(), Some("USD"), &mut usd);
+        merge_history_rows(
+            response["history"].rows(),
+            MarketKind::Shares,
+            Some("USD"),
+            &mut usd,
+        );
         assert_eq!(usd.values().next().unwrap().1.currency, "USD");
 
         let mut rub = BTreeMap::new();
-        merge_history_rows(response["history"].rows(), Some("RUB"), &mut rub);
+        merge_history_rows(
+            response["history"].rows(),
+            MarketKind::Shares,
+            Some("RUB"),
+            &mut rub,
+        );
         assert_eq!(rub.values().next().unwrap().1.currency, "RUB");
     }
 
@@ -973,11 +1301,14 @@ mod tests {
         let date = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
         assert_eq!(
             history_boards(boards, date("2026-01-01"), date("2026-09-01")),
-            vec!["TQBR".to_string(), "TQTF".to_string()]
+            vec![
+                (MarketKind::Shares, "TQBR".to_string()),
+                (MarketKind::Shares, "TQTF".to_string()),
+            ]
         );
         assert_eq!(
             history_boards(boards, date("2021-01-01"), date("2021-12-31")),
-            vec!["TQTF".to_string()]
+            vec![(MarketKind::Shares, "TQTF".to_string())]
         );
         assert!(history_boards(boards, date("2010-01-01"), date("2010-12-31")).is_empty());
     }
@@ -996,14 +1327,14 @@ mod tests {
         let date = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
         // Today's bar is not in ISS history yet: no boards, but still listed.
         assert!(history_boards(boards, date("2026-10-30"), date("2026-10-30")).is_empty());
-        assert!(main_share_boards(boards).next().is_some());
+        assert!(main_market_boards(boards).next().is_some());
 
         let response = parse(
             r#"{"boards": {
                 "columns": ["boardid","market","engine","history_from","history_till"],
                 "data": [["SMAL","shares","stock","2008-05-22","2026-10-29"]]}}"#,
         );
-        assert!(main_share_boards(&response["boards"]).next().is_none());
+        assert!(main_market_boards(&response["boards"]).next().is_none());
     }
 
     #[test]
@@ -1025,12 +1356,18 @@ mod tests {
         let date = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
         assert_eq!(
             history_boards(boards, date("2008-01-01"), date("2010-12-31")),
-            vec!["EQBR".to_string(), "EQNL".to_string()]
+            vec![
+                (MarketKind::Shares, "EQBR".to_string()),
+                (MarketKind::Shares, "EQNL".to_string()),
+            ]
         );
         // While both boards traded in 2013, the T+ board wins each date.
         assert_eq!(
             history_boards(boards, date("2013-06-01"), date("2013-06-30")),
-            vec!["TQBR".to_string(), "EQBR".to_string()]
+            vec![
+                (MarketKind::Shares, "TQBR".to_string()),
+                (MarketKind::Shares, "EQBR".to_string()),
+            ]
         );
         let response = parse(
             r#"{"history": {
@@ -1041,7 +1378,12 @@ mod tests {
                 ]}}"#,
         );
         let mut merged = BTreeMap::new();
-        merge_history_rows(response["history"].rows(), Some("RUB"), &mut merged);
+        merge_history_rows(
+            response["history"].rows(),
+            MarketKind::Shares,
+            Some("RUB"),
+            &mut merged,
+        );
         assert_eq!(
             merged.values().next().unwrap().1.close,
             Decimal::from_str("0.97").unwrap()
@@ -1074,6 +1416,7 @@ mod tests {
         let quote = latest_quote_from_tables(
             &response["securities"],
             &response["marketdata"],
+            MarketKind::Shares,
             Some("RUB"),
         )
         .unwrap();
@@ -1087,6 +1430,167 @@ mod tests {
     }
 
     #[test]
+    fn latest_bond_quote_scales_by_face_value() {
+        let response = parse(
+            r#"{
+            "securities": {"columns": ["SECID","BOARDID","PREVPRICE","PREVDATE","CURRENCYID","FACEVALUE","FACEUNIT"],
+                "data": [["SU52004RMFS7","TQOB",82,"2026-12-29","SUR",1527.23,"SUR"]]},
+            "marketdata": {"columns": ["SECID","BOARDID","LAST","LCURRENTPRICE","OPEN","HIGH","LOW","VOLTODAY","SYSTIME"],
+                "data": [["SU52004RMFS7","TQOB",81.8,81.845,82.202,82.202,81.009,4887,"2026-12-30 23:50:37"]]}
+            }"#,
+        );
+        let quote = latest_quote_from_tables(
+            &response["securities"],
+            &response["marketdata"],
+            MarketKind::Bonds,
+            Some("RUB"),
+        )
+        .unwrap();
+        assert_eq!(quote.close, Decimal::from_str("1249.27414").unwrap());
+        assert_eq!(quote.open, Some(Decimal::from_str("1255.4136046").unwrap()));
+        assert_eq!(quote.low, Some(Decimal::from_str("1237.1937507").unwrap()));
+        assert_eq!(quote.currency, "RUB");
+    }
+
+    #[test]
+    fn foreign_faceunit_bond_on_tqcb_uses_faceunit_currency_in_quote_and_history() {
+        let latest = parse(
+            r#"{
+            "securities": {"columns": ["SECID","BOARDID","PREVPRICE","PREVDATE","CURRENCYID","FACEVALUE","FACEUNIT"],
+                "data": [["RU000A105RH2","TQCB",82.0,"2026-12-29","SUR",1000,"USD"]]},
+            "marketdata": {"columns": ["SECID","BOARDID","LAST","LCURRENTPRICE","OPEN","HIGH","LOW","VOLTODAY","SYSTIME"],
+                "data": [["RU000A105RH2","TQCB",82.1,null,82.0,82.5,81.9,50,"2026-12-30 18:00:00"]]}
+            }"#,
+        );
+        let quote = latest_quote_from_tables(
+            &latest["securities"],
+            &latest["marketdata"],
+            MarketKind::Bonds,
+            Some("USD"),
+        )
+        .unwrap();
+        assert_eq!(quote.close, Decimal::from_str("821").unwrap());
+        assert_eq!(quote.currency, "USD");
+
+        let hist = parse(
+            r#"{"history": {
+                "columns": ["BOARDID","TRADEDATE","OPEN","HIGH","LOW","CLOSE","LEGALCLOSEPRICE","VOLUME","CURRENCYID","FACEVALUE","FACEUNIT"],
+                "data": [["TQCB","2026-12-29",81.5,82.5,81.0,82.1,null,100,"SUR",1000,"USD"]]}}"#,
+        );
+        let mut merged = BTreeMap::new();
+        merge_history_rows(
+            hist["history"].rows(),
+            MarketKind::Bonds,
+            Some("USD"),
+            &mut merged,
+        );
+        let (_, bar) = merged.values().next().unwrap();
+        assert_eq!(bar.close, Decimal::from_str("821").unwrap());
+        assert_eq!(bar.open, Some(Decimal::from_str("815").unwrap()));
+        assert_eq!(bar.currency, "USD");
+    }
+
+    #[test]
+    fn bond_quote_falls_back_to_prevprice_and_skips_invalid_face_value() {
+        let prev = parse(
+            r#"{
+            "securities": {"columns": ["SECID","BOARDID","PREVPRICE","PREVDATE","CURRENCYID","FACEVALUE","FACEUNIT"],
+                "data": [["SU26254RMFS1","TQOB",80.5,"2026-12-29","SUR",1000,"SUR"]]},
+            "marketdata": {"columns": ["SECID","BOARDID","LAST","LCURRENTPRICE","SYSTIME"],
+                "data": [["SU26254RMFS1","TQOB",null,null,"2026-12-30 06:50:00"]]}
+            }"#,
+        );
+        let quote = latest_quote_from_tables(
+            &prev["securities"],
+            &prev["marketdata"],
+            MarketKind::Bonds,
+            None,
+        )
+        .unwrap();
+        assert_eq!(quote.close, Decimal::from_str("805").unwrap());
+        assert_eq!(quote.currency, "RUB");
+
+        let zero_fv = parse(
+            r#"{
+            "securities": {"columns": ["SECID","BOARDID","PREVPRICE","PREVDATE","CURRENCYID","FACEVALUE","FACEUNIT"],
+                "data": [["BAD1","TQCB",90.0,"2026-12-29","SUR",0,"SUR"]]},
+            "marketdata": {"columns": ["SECID","BOARDID","LAST","LCURRENTPRICE","SYSTIME"],
+                "data": [["BAD1","TQCB",90.0,null,"2026-12-30 12:00:00"]]}
+            }"#,
+        );
+        assert!(latest_quote_from_tables(
+            &zero_fv["securities"],
+            &zero_fv["marketdata"],
+            MarketKind::Bonds,
+            None,
+        )
+        .is_none());
+
+        let invalid_hist = parse(
+            r#"{"history": {
+                "columns": ["BOARDID","TRADEDATE","CLOSE","CURRENCYID","FACEVALUE","FACEUNIT"],
+                "data": [
+                    ["TQOB","2026-12-25",80.5,"SUR",0,"SUR"],
+                    ["TQOB","2026-12-26",80.5,"SUR",null,"SUR"]
+                ]}}"#,
+        );
+        let mut merged = BTreeMap::new();
+        merge_history_rows(
+            invalid_hist["history"].rows(),
+            MarketKind::Bonds,
+            None,
+            &mut merged,
+        );
+        assert!(merged.is_empty());
+    }
+
+    #[test]
+    fn bond_boards_and_isin_resolution_select_main_traded_issue() {
+        let boards = parse(
+            r#"{"boards": {
+                "columns": ["boardid","market","engine","history_from","history_till"],
+                "data": [
+                    ["TQOB","bonds","stock","2021-07-01","2026-12-30"],
+                    ["AUCT","bonds","stock","2021-07-01","2026-12-30"],
+                    ["QBND","bonds","stock","2021-07-01","2026-12-30"]
+                ]}}"#,
+        );
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert_eq!(
+            history_boards(&boards["boards"], d("2026-01-01"), d("2026-12-30")),
+            vec![(MarketKind::Bonds, "TQOB".to_string())]
+        );
+
+        let search = parse(
+            r#"{"securities": {
+                "columns": ["secid","isin","is_traded","primary_boardid"],
+                "data": [
+                    ["OLD_OFZ","RU000A103MX5",0,"EQOB"],
+                    ["SU52004RMFS7","RU000A103MX5",1,"TQOB"]
+                ]}}"#,
+        );
+        assert_eq!(
+            extract_matching_bond_secid(&search["securities"], "ru000a103mx5").as_deref(),
+            Some("SU52004RMFS7")
+        );
+        assert!(is_ru_isin("RU000A103MX5"));
+        assert!(!is_ru_isin("SU52004RMFS7"));
+        assert!(!is_ru_isin("US912810TH14"));
+    }
+
+    #[test]
+    fn profile_reads_faceunit_for_foreign_currency_bond() {
+        let response = parse(
+            r#"{"description": {"columns": ["name","value"], "data": [
+                ["SECID","RU000A105RH2"],["NAME","Газпром капитал ЗО37"],
+                ["ISIN","RU000A105RH2"],["TYPE","corporate_bond"],["FACEUNIT","USD"]]}}"#,
+        );
+        let profile = profile_from_description(&response["description"]).unwrap();
+        assert_eq!(profile.quote_type.as_deref(), Some("BOND"));
+        assert_eq!(profile.currency.as_deref(), Some("USD"));
+    }
+
+    #[test]
     fn latest_quote_falls_back_to_previous_close_before_first_trade() {
         let response = parse(
             r#"{
@@ -1096,9 +1600,13 @@ mod tests {
                 "data": [["SBER","TQBR",null,null,"2026-09-24 06:50:00"]]}
             }"#,
         );
-        let quote =
-            latest_quote_from_tables(&response["securities"], &response["marketdata"], None)
-                .unwrap();
+        let quote = latest_quote_from_tables(
+            &response["securities"],
+            &response["marketdata"],
+            MarketKind::Shares,
+            None,
+        )
+        .unwrap();
         assert_eq!(quote.close, Decimal::from_str("301.5").unwrap());
         assert_eq!(
             quote.timestamp,
@@ -1111,10 +1619,13 @@ mod tests {
         let response = parse(
             r#"{"securities": {"columns": [], "data": []}, "marketdata": {"columns": [], "data": []}}"#,
         );
-        assert!(
-            latest_quote_from_tables(&response["securities"], &response["marketdata"], None)
-                .is_none()
-        );
+        assert!(latest_quote_from_tables(
+            &response["securities"],
+            &response["marketdata"],
+            MarketKind::Shares,
+            None,
+        )
+        .is_none());
     }
 
     #[test]
@@ -1125,17 +1636,21 @@ mod tests {
                 "data": [
                     ["AFLT","Аэрофлот","Аэрофлот-росс.авиалин(ПАО)ао","RU0009062285",1,"common_share","TQBR"],
                     ["RU0009062285","Аэрофлот-2","ОАО Аэрофлот (2 в)",null,0,"common_share","EQBS"],
-                    ["TMOS","TMOS ETF","БПИФ Т-Капитал Индекс МосБиржи","RU000A101X76",1,"exchange_ppif","TQBR"]
+                    ["TMOS","TMOS ETF","БПИФ Т-Капитал Индекс МосБиржи","RU000A101X76",1,"exchange_ppif","TQBR"],
+                    ["SU26254RMFS1","ОФЗ 26254","ОФЗ-ПД 26254 03/10/2040","RU000A10D533",1,"ofz_bond","TQOB"]
                 ]}}"#,
         );
         let results = search_results_from_table(&response["securities"], "AFLT");
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 3);
         assert_eq!(results[0].symbol, "AFLT");
         assert_eq!(results[0].exchange_mic.as_deref(), Some("MISX"));
         assert_eq!(results[0].asset_type, "EQUITY");
         assert_eq!(results[0].data_source.as_deref(), Some("MOEX"));
         assert_eq!(results[0].currency.as_deref(), Some("RUB"));
         assert_eq!(results[1].asset_type, "ETF");
+        assert_eq!(results[2].symbol, "SU26254RMFS1");
+        assert_eq!(results[2].asset_type, "BOND");
+        assert_eq!(results[2].currency.as_deref(), Some("RUB"));
     }
 
     #[test]
@@ -1178,6 +1693,7 @@ mod tests {
         let row = response["t"].rows().next().unwrap();
         assert_eq!(row.decimal("P"), Some(Decimal::from_str("0.7941").unwrap()));
     }
+
     #[test]
     fn search_retains_exact_delisted_symbols_and_isins_without_fuzzy_inactive_results() {
         let response = parse(

@@ -57,7 +57,7 @@ jobs:
           shared-key:
             release-${{ env.TARGET == 'aarch64-pc-windows-msvc' && 'windows-aarch64' ||
             'windows-x86_64' }}
-          save-if: false
+          save-if: true
 
       - name: Sync node version and setup cache
         uses: actions/setup-node@v4

@@ -1,13 +1,13 @@
 //! Application HTTP clients with a consistent certificate policy on every platform.
 //!
-//! Retains the Mozilla roots used before reqwest 0.13, without requiring Android
-//! platform-verifier initialization. Callers retain control of timeouts, redirects,
-//! and HTTP support for local services.
+//! Uses the platform trust store on desktop and bundled Mozilla roots on mobile.
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
 use std::sync::LazyLock;
 
 pub mod timeouts;
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
 static ROOTS: LazyLock<Vec<reqwest::Certificate>> = LazyLock::new(|| {
     webpki_root_certs::TLS_SERVER_ROOT_CERTS
         .iter()
@@ -19,9 +19,16 @@ static ROOTS: LazyLock<Vec<reqwest::Certificate>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Start a client with verified TLS using only the bundled Mozilla trust roots.
+/// Start a client with verified TLS using the platform trust store on desktop.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().tls_certs_only(ROOTS.iter().cloned())
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        reqwest::Client::builder().tls_certs_only(ROOTS.iter().cloned())
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        reqwest::Client::builder()
+    }
 }
 
 /// Construct the default application client, matching `reqwest::Client::new`.
@@ -38,6 +45,7 @@ mod tests {
 
     #[test]
     fn bundled_roots_build_a_client() {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         assert!(!ROOTS.is_empty());
         client_builder().build().unwrap();
     }

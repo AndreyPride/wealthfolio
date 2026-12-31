@@ -106,8 +106,10 @@ describe.each(Object.entries(catalogs))("profile translations: %s", (path, catal
       resources: { [lang]: { common: catalog.default } },
     });
     const t = instance.getFixedT(lang, "common");
+    const errors: Record<string, string> = catalog.default.profiles.errors;
+    const plural = new Intl.PluralRules(lang).select(30);
     expect(profileErrorMessage("PROFILE_COOLDOWN: Try again in 30 seconds.", t)).toBe(
-      catalog.default.profiles.errors.cooldown_other.replace("{{count}}", "30"),
+      (errors[`cooldown_${plural}`] ?? errors.cooldown_other).replace("{{count}}", "30"),
     );
     expect(profileErrorMessage("PROFILE_ORIGIN_REJECTED: internal details", t)).toBe(
       catalog.default.profiles.errors.originRejected,
